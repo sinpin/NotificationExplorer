@@ -1,0 +1,12 @@
+<resources>
+    <!--
+        We use a Material3 Compose theme (AppTheme in AppTheme.kt) for all
+        in-app styling.  This window-level theme only needs to suppress the
+        action bar and set a neutral window background so there is no white
+        flash before Compose paints its first frame.
+    -->
+    <style name="Theme.NotificationExplorer" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/darker_gray</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>
