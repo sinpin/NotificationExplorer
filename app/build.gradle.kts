@@ -63,8 +63,5 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.7.7")
     implementation("io.coil-kt:coil-compose:2.6.0")
 
-    // PDF Export
-    implementation("com.github.librepdf:openpdf:2.0.3")
-
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

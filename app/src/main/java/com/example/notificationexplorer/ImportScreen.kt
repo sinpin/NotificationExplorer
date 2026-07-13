@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -81,6 +82,14 @@ fun ImportScreen(onDone: () -> Unit) {
     var isLoading     by remember { mutableStateOf(false) }
     var resultMessage by remember { mutableStateOf<String?>(null) }
     var importProgress by remember { mutableStateOf(0f) }
+    var selectedPlatform by remember { mutableStateOf("com.whatsapp") }
+    
+    val platforms = listOf(
+        "com.whatsapp" to "WhatsApp",
+        "org.telegram.messenger" to "Telegram",
+        "com.microsoft.teams" to "MS Teams",
+        "com.example.other" to "Other Format"
+    )
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -213,6 +222,22 @@ fun ImportScreen(onDone: () -> Unit) {
                             singleLine = true
                         )
 
+                        Text("Select Source Platform", style = MaterialTheme.typography.bodyMedium)
+                        // Wrapping chips in a flow row is ideal, but for simplicity we can use a Row with horizontal scroll or a grid.
+                        // We will just use a Row with scroll.
+                        androidx.compose.foundation.layout.Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            platforms.forEach { (pkg, label) ->
+                                FilterChip(
+                                    selected = selectedPlatform == pkg,
+                                    onClick = { selectedPlatform = pkg },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+
                         if (cur.participants.isNotEmpty()) {
                             Text("Which participant is you?",
                                 style = MaterialTheme.typography.bodyMedium)
@@ -239,7 +264,8 @@ fun ImportScreen(onDone: () -> Unit) {
                                 scope.launch {
                                     val count = withContext(Dispatchers.IO) {
                                         saveImportedChat(
-                                            context, cur, titleField.trim().ifBlank { "Imported chat" }, meSelection
+                                            context, cur, titleField.trim().ifBlank { "Imported chat" }, meSelection, selectedPlatform
+
                                         )
                                     }
                                     resultMessage = "✅ Imported $count message(s) into \"$titleField\"."
@@ -329,14 +355,15 @@ private suspend fun saveImportedChat(
     context: android.content.Context,
     parsed: ParsedChat,
     title: String,
-    meName: String?
+    meName: String?,
+    selectedPlatform: String
 ): Int {
     Log.i("ImportScreen", "saveImportedChat called: title=$title, messages=${parsed.messages.size}, meName=$meName")
     val db = AppDatabase.getInstance(context)
     val entities = parsed.messages.map { m ->
         val dedupeKey = "import|$title|${m.sender}|${m.text ?: ""}|${m.timestamp}"
         MessageEntity(
-            packageName    = "com.whatsapp",
+            packageName    = selectedPlatform,
             appVariant     = "IMPORT",
             conversationTitle = title,
             sender         = m.sender,

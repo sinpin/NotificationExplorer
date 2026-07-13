@@ -10,5 +10,7 @@ data class ConversationSummary(
     val cnt: Int,
     val lastTime: Long,
     /** Text or type-label of the most recent message, for the snippet preview. */
-    val lastText: String?
+    val lastText: String?,
+    /** The actual messageType of the most recent message, so the UI knows if it's a call/etc. */
+    val lastMessageType: String?
 )

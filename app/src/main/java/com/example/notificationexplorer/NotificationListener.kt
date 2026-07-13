@@ -54,7 +54,19 @@ class NotificationListener : NotificationListenerService() {
         "org.telegram.messenger",
         "org.telegram.messenger.web",
         "org.telegram.plus",
-        "com.example.notificationexplorer"
+        "com.example.notificationexplorer",
+        "com.google.android.gm",
+        "com.microsoft.teams",
+        "com.microsoft.office.outlook",
+        // Facebook Messenger
+        "com.facebook.orca",
+        "com.facebook.mlite",
+        // VoIP / Messaging Apps
+        "com.fongo.dellvoice",
+        "com.pinger.textfree",
+        "com.pinger.textfree.call",
+        // HouseSigma – property listing app
+        "com.housesigma.android"
     )
 
     companion object {
@@ -141,7 +153,98 @@ class NotificationListener : NotificationListenerService() {
             "com.samsung.android.incallui", "com.oneplus.dialer",
             "com.motorola.incallui" -> "PHONE"
             "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus" -> "TG"
+            "com.google.android.gm" -> "GMAIL"
+            "com.microsoft.teams" -> "TEAMS"
+            "com.facebook.orca", "com.facebook.mlite" -> "FB"
+            "com.fongo.dellvoice" -> "FONGO"
+            "com.pinger.textfree", "com.pinger.textfree.call" -> "TEXTFREE"
+            "com.housesigma.android" -> "HOUSESIGMA"
             else -> "WA"
+        }
+
+        // Ignore Telegram music playback notifications:
+        // 1. By category (Transport/Service/Status)
+        // 2. By title that looks like a media filename (e.g., "05_julio_iglesias.mp3")
+        if (appVariant == "TG") {
+            val isMusicCategory = notification.category == Notification.CATEGORY_TRANSPORT
+                    || notification.category == Notification.CATEGORY_SERVICE
+                    || notification.category == Notification.CATEGORY_STATUS
+            val rawTitleForCheck = try { extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() } catch (_: Exception) { null }
+            val isMusicFilename = rawTitleForCheck?.let { t ->
+                val lower = t.lowercase().trimEnd()
+                lower.endsWith(".mp3") || lower.endsWith(".mp4") || lower.endsWith(".m4a") ||
+                lower.endsWith(".ogg") || lower.endsWith(".opus") || lower.endsWith(".flac") ||
+                lower.endsWith(".wav") || lower.endsWith(".aac") || lower.endsWith(".wma") ||
+                lower.endsWith(".webm") || lower.endsWith(".mkv") || lower.endsWith(".avi")
+            } ?: false
+            if (isMusicCategory || isMusicFilename) {
+                Log.d(TAG, "Ignoring Telegram music playback notification: title=$rawTitleForCheck category=${notification.category}")
+                return
+            }
+        }
+
+        // ── Facebook: skip non-message notifications (likes, reactions, comments) ──
+        if (appVariant == "FB") {
+            val fbTitle = try { extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() } catch (e: Exception) { null } ?: ""
+            val fbText  = try { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()  } catch (e: Exception) { null } ?: ""
+            val combined = "$fbTitle $fbText".lowercase()
+            // Skip group/event activity notifications and generic alerts
+            val nonMsgKeywords = listOf(
+                "liked", "reacted to", "commented on", "replied to your comment",
+                "tagged you", "mentioned you in", "shared your", "friend request",
+                "birthday", "event", "memory", "suggested", "marketplace",
+                "پسندید", "واکنش نشان داد"
+            )
+            if (nonMsgKeywords.any { combined.contains(it) }) {
+                Log.d(TAG, "Ignoring Facebook non-message notification: $fbTitle")
+                return
+            }
+            // Only keep if it looks like a direct/group message (MessagingStyle or has a text)
+            val fbStyle = try { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification) } catch (e: Exception) { null }
+            val fbMsgText = try { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() } catch (e: Exception) { null }
+            if (fbStyle == null && fbMsgText.isNullOrBlank()) {
+                Log.d(TAG, "Ignoring Facebook notification with no message content")
+                return
+            }
+        }
+
+        // ── HouseSigma: group by extracted property address ───────────────────
+        if (appVariant == "HOUSESIGMA") {
+            val hsTitle = try { extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() } catch (e: Exception) { null } ?: ""
+            val hsText  = try { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()  } catch (e: Exception) { null } ?: ""
+
+            // Extract address: HouseSigma usually formats notifications as:
+            //   "Sold: 123 Main St, Toronto" or "123 Main St, Toronto – Price Changed"
+            val address = extractHouseSigmaAddress(hsTitle, hsText)
+            val status  = extractHouseSigmaStatus(hsTitle, hsText)
+            val body    = if (status.isNotBlank()) "[$status] $hsText" else hsText
+
+            scope.launch {
+                try {
+                    val db = AppDatabase.getInstance(applicationContext)
+                    val dedupeKey = "HS_${address}_${sbn.postTime}"
+                    if (!db.messageDao().exists(dedupeKey)) {
+                        db.messageDao().insert(
+                            MessageEntity(
+                                packageName       = sbn.packageName,
+                                conversationTitle = address,
+                                sender            = status.ifBlank { "HouseSigma" },
+                                messageText       = body,
+                                messageType       = "TEXT",
+                                mediaPath         = null,
+                                timestamp         = sbn.postTime,
+                                notificationKey   = sbn.key,
+                                postTime          = sbn.postTime,
+                                dedupeKey         = dedupeKey,
+                                isReadMessage     = false
+                            )
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error saving HouseSigma notification", e)
+                }
+            }
+            return
         }
 
         // ── Early call-notification branch ────────────────────────────────────
@@ -174,24 +277,34 @@ class NotificationListener : NotificationListenerService() {
             return
         }
 
-        val rawTitle = try { extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() } catch (e: Exception) { null }
+        val rawTitle = try { extras.getCharSequence(Notification.EXTRA_TITLE) } catch (e: Exception) { null }
         val text = try { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() } catch (e: Exception) { null }
         val bigText = try { extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() } catch (e: Exception) { null }
         val summaryText = try { extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString() } catch (e: Exception) { null }
         val finalText = bigText ?: text ?: summaryText
 
         // 2. Content-based summary notification check (useless summaries like "WA Business: 2 messages from 2 chats")
-        if (isSummaryNotification(rawTitle, finalText)) {
+        if (isSummaryNotification(rawTitle?.toString(), finalText)) {
             Log.d(TAG, "Ignoring summary notification: Title='$rawTitle', Text='$finalText'")
             return
         }
 
         // 3. System / Backup notification routing
-        val isSystem = isSystemNotification(rawTitle, finalText)
+        val isSystem = isSystemNotification(rawTitle?.toString(), finalText)
+        
+        val originalTitle = rawTitle?.toString() ?: ""
         var conversationTitle = if (isSystem) {
             "System Messages"
+        } else if (appVariant == "GMAIL") {
+            "Gmail"
+        } else if (appVariant == "TEAMS") {
+            "Teams"
         } else {
-            cleanConversationTitle(rawTitle)
+            ChatUtils.cleanConversationTitle(originalTitle)
+        }
+
+        if (originalTitle != conversationTitle && !isSystem && appVariant != "GMAIL" && appVariant != "TEAMS" && conversationTitle != null) {
+            Log.d(TAG, "Cleaned title: '${ChatUtils.escapeString(originalTitle)}' -> '$conversationTitle'")
         }
 
         // Defensive try/catch for extras parsing
@@ -213,10 +326,12 @@ class NotificationListener : NotificationListenerService() {
 
         // Fallback for SMS or unknown titles (Issue 4)
         if (!isSystem && conversationTitle.isNullOrBlank()) {
-            conversationTitle = rawTitle?.trim()?.takeIf { it.isNotBlank() }
+            val fallbackTitle = rawTitle?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            conversationTitle = ChatUtils.cleanConversationTitle(fallbackTitle)
             if (conversationTitle.isNullOrBlank()) {
                 val allStyleMsgs = (historicMessages.orEmpty() + currentMessages.orEmpty())
-                conversationTitle = allStyleMsgs.lastOrNull()?.person?.name?.toString()
+                val personName = allStyleMsgs.lastOrNull()?.person?.name?.toString()
+                conversationTitle = ChatUtils.cleanConversationTitle(personName)
             }
             if (conversationTitle.isNullOrBlank()) {
                 conversationTitle = "Unknown"
@@ -242,10 +357,18 @@ class NotificationListener : NotificationListenerService() {
 
                 if (allStyleMessages.isNotEmpty()) {
                     for (msg in allStyleMessages) {
-                        val sender = if (isSystem) "System" else (msg.person?.name?.toString() ?: conversationTitle)
+                        var msgTextStr = msg.text?.toString()
+                        
+                        // Telegram fallback: if text is just "Message" or "Photo" or similar, try pulling real text
+                        if (appVariant == "TG" && (msgTextStr == "Message" || msgTextStr.isNullOrBlank())) {
+                            val altText = finalText?.trim()
+                            if (!altText.isNullOrBlank()) msgTextStr = altText
+                        }
+
+                        val sender = if (isSystem) "System" else if (appVariant == "GMAIL" || appVariant == "TEAMS") rawTitle?.toString() else (msg.person?.name?.toString() ?: conversationTitle)
                         val isMe = selfName != null && sender == selfName
                         val isStickerMsg = msg.dataMimeType == "image/webp" &&
-                                msg.text.isNullOrBlank()
+                                msgTextStr.isNullOrBlank()
                         
                         // Extract reply and reaction info if available (API 24+)
                         val msgExtras = msg.extras
@@ -265,7 +388,7 @@ class NotificationListener : NotificationListenerService() {
                             }
                         }
 
-                        Log.d(TAG, "Saving style message from $sender: ${msg.text?.take(20)}...")
+                        Log.d(TAG, "Saving style message from $sender: ${msgTextStr?.take(20)}...")
                         saveMessage(
                             db = db,
                             packageName = sbn.packageName,
@@ -273,7 +396,7 @@ class NotificationListener : NotificationListenerService() {
                             conversationTitle = conversationTitle,
                             sender = sender,
                             senderPhone = senderPhone,
-                            text = msg.text?.toString(),
+                            text = msgTextStr,
                             timestamp = msg.timestamp,
                             postTime = sbn.postTime,
                             notificationKey = sbn.key,
@@ -293,7 +416,7 @@ class NotificationListener : NotificationListenerService() {
                     if (finalText != null) {
                         val picture = extras.get(Notification.EXTRA_PICTURE) as? Bitmap
                         Log.d(TAG, "Saving fallback message: ${finalText.take(20)}...")
-                        val sender = if (isSystem) "System" else conversationTitle
+                        val sender = if (isSystem) "System" else if (appVariant == "GMAIL" || appVariant == "TEAMS") rawTitle?.toString() else conversationTitle
                         saveMessage(
                             db = db,
                             packageName = sbn.packageName,
@@ -345,15 +468,47 @@ class NotificationListener : NotificationListenerService() {
         val dedupeKey = "${conversationTitle ?: ""}|${sender ?: ""}|${text ?: ""}|$timestamp"
         if (db.messageDao().exists(dedupeKey)) {
             Log.v(TAG, "Message already exists (dedupe hit): $dedupeKey")
-            // Already captured from a previous bundle re-post; skip silently.
+            // Already captured — but if the new one has complete media and the stored one
+            // has no mediaPath (was saved from a partial/preview URI), update it.
+            if (dataUri != null) {
+                val existing = db.messageDao().getByDedupeKey(dedupeKey)
+                if (existing != null && existing.mediaPath.isNullOrBlank()) {
+                    try {
+                        val (_, path) = extractMedia(dataUri, dataMimeType, notificationKey ?: "n")
+                        if (!path.isNullOrBlank()) {
+                            db.messageDao().updateMediaPath(existing.id, path)
+                            Log.i(TAG, "Updated mediaPath for existing message: $dedupeKey → $path")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not update media for existing message", e)
+                    }
+                }
+            }
             return
         }
 
-        // Time-window duplicate check (within 10 seconds)
+        // Time-window duplicate check (within 10 seconds, same title+sender+text)
         val minTime = timestamp - 10000L
         val maxTime = timestamp + 10000L
-        if (db.messageDao().existsSimilar(conversationTitle, sender, text, minTime, maxTime)) {
+        val similarId = db.messageDao().findSimilarId(conversationTitle, sender, text, minTime, maxTime)
+        if (similarId != null) {
             Log.v(TAG, "Message already exists within 10s window: $conversationTitle | $sender | $text")
+            // For media messages: if the existing row has no mediaPath but we now have
+            // a completed dataUri, upgrade the stored record instead of discarding.
+            if (dataUri != null) {
+                val existing = db.messageDao().getById(similarId)
+                if (existing != null && existing.mediaPath.isNullOrBlank()) {
+                    try {
+                        val (_, path) = extractMedia(dataUri, dataMimeType, notificationKey ?: "n")
+                        if (!path.isNullOrBlank()) {
+                            db.messageDao().updateMediaPath(existing.id, path)
+                            Log.i(TAG, "Upgraded media for 10s-window duplicate: $path")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not upgrade media for window duplicate", e)
+                    }
+                }
+            }
             return
         }
 
@@ -395,6 +550,15 @@ class NotificationListener : NotificationListenerService() {
                 messageType = "IMAGE"
             }
             isSticker -> messageType = "STICKER"
+        }
+
+        // ── Detect Mentions ───────────────────────────────────────────────────
+        val textStr = text?.lowercase() ?: ""
+        val isMention = textStr.contains("@") || 
+                        textStr.contains("mentioned you")
+        
+        if (isMention && !messageType.contains("_IMPORTANT")) {
+            messageType += "_IMPORTANT"
         }
 
         try {
@@ -475,13 +639,6 @@ class NotificationListener : NotificationListenerService() {
         }
     }
 
-    private fun cleanConversationTitle(title: String?): String? {
-        if (title == null) return null
-        // Matches patterns like "Group Name (5 messages): Shima" or "Group Name (2 messages)"
-        val pattern = Regex("""\s*\([0-9\u0660-\u0669\u06F0-\u06F9]+\s*[^)]*\)(?::\s*.*)?$""")
-        return title.replace(pattern, "").trim()
-    }
-
     // ── Call notification helpers ─────────────────────────────────────────────
 
     /**
@@ -520,19 +677,28 @@ class NotificationListener : NotificationListenerService() {
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.lowercase() ?: ""
         val text  = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.lowercase()  ?: ""
         val combined = "$channelId $title $text"
+        val titleAndText = "$title $text"
         val isVideo = combined.contains("video")
+        
+        // Prioritize missed and outgoing which are definitive states
         return when {
             combined.contains("missed") || combined.contains("از دست رفته") ||
                 combined.contains("perdida") ->
                 if (isVideo) "CALL_VIDEO_MISSED" else "CALL_MISSED"
+                
             combined.contains("outgoing") || combined.contains("خروجی") ->
                 if (isVideo) "CALL_VIDEO_OUTGOING" else "CALL_OUTGOING"
-            combined.contains("ongoing") || combined.contains("in progress") ||
-                combined.contains("در حال") ->
-                "CALL_ONGOING"
-            combined.contains("incoming") || combined.contains("ringing") ||
-                combined.contains("calling") || combined.contains("ورودی") ->
+                
+            // Check incoming before ongoing because channelId might contain "ongoing_call"
+            titleAndText.contains("incoming") || titleAndText.contains("ringing") ||
+                titleAndText.contains("calling") || titleAndText.contains("ورودی") ||
+                combined.contains("incoming_call") ->
                 if (isVideo) "CALL_VIDEO_INCOMING" else "CALL_INCOMING"
+                
+            titleAndText.contains("ongoing") || titleAndText.contains("in progress") ||
+                titleAndText.contains("در حال") ->
+                "CALL_ONGOING"
+                
             else -> if (isVideo) "CALL_VIDEO_INCOMING" else "CALL_INCOMING"
         }
     }
@@ -548,7 +714,41 @@ class NotificationListener : NotificationListenerService() {
         phone: String?,
         postTime: Long
     ) {
-        val dedupeKey = "CALL|$packageName|$callerName|$callType|${postTime / 10_000}"
+        // Window: 15 min for ongoing, 5 min for all others
+        val windowMs = if (callType == "CALL_ONGOING") 15 * 60 * 1000L else 5 * 60 * 1000L
+        val windowStart = postTime - windowMs
+        val existing = db.messageDao().findLatestCallForCaller(callerName, packageName, windowStart)
+
+        if (existing != null) {
+            // Update in-place: keep the most informative text, advance timestamp
+            val bestText = when {
+                !detail.isNullOrBlank() -> detail
+                !existing.messageText.isNullOrBlank() -> existing.messageText
+                else -> null
+            }
+            // Promote call type: ONGOING < INCOMING < MISSED/OUTGOING (more specific wins)
+            val betterType = if (
+                callType != "CALL_ONGOING" &&
+                (existing.messageType == "CALL_ONGOING" || existing.messageType == "CALL_INCOMING")
+            ) callType else existing.messageType
+
+            val newDedupeKey = "CALL|$packageName|$callerName|$betterType|${postTime / 300_000}"
+            db.messageDao().updateMessage(
+                id        = existing.id,
+                text      = bestText,
+                timestamp = postTime,
+                postTime  = postTime,
+                dedupeKey = newDedupeKey
+            )
+            // Also fix the messageType if it should be promoted
+            if (betterType != existing.messageType) {
+                db.messageDao().updateCallType(existing.id, betterType)
+            }
+            Log.d(TAG, "Updated call in-place [$betterType] for $callerName")
+            return
+        }
+
+        val dedupeKey = "CALL|$packageName|$callerName|$callType|${postTime / 300_000}"
         if (db.messageDao().exists(dedupeKey)) {
             Log.d(TAG, "Duplicate call notification skipped: $dedupeKey")
             return
@@ -613,5 +813,54 @@ class NotificationListener : NotificationListenerService() {
         // Content is already persisted in onNotificationPosted.
         // We deliberately never call cancelNotification() / snoozeNotification()
         // or open the conversation, so WhatsApp read receipts are never triggered.
+    }
+
+    // ── HouseSigma Helpers ────────────────────────────────────────────────────
+
+    /**
+     * Known HouseSigma notification status prefixes / keywords.
+     */
+    private val houseSigmaStatuses = listOf(
+        "sold", "terminated", "cancelled", "canceled", "expired",
+        "price change", "price changed", "price reduced", "price drop",
+        "new listing", "back on market", "conditional", "firm", "leased",
+        "rented", "withdrawn", "suspended", "extended", "active"
+    )
+
+    /**
+     * Extracts the property address from a HouseSigma notification.
+     *
+     * HouseSigma notifications come in forms like:
+     *   Title: "Sold: 123 Main St, Toronto, ON"       → address = "123 Main St, Toronto, ON"
+     *   Title: "123 Main St, Toronto"                 → address = "123 Main St, Toronto"
+     *   Text:  "Price Drop on 456 Oak Ave, Mississauga" → address = "456 Oak Ave, Mississauga"
+     */
+    private fun extractHouseSigmaAddress(title: String, text: String): String {
+        val combined = "$title $text"
+
+        // Pattern 1: "Status: <address>" — status keyword followed by a colon
+        val colonPattern = Regex("""(?:${houseSigmaStatuses.joinToString("|") { Regex.escape(it) }})\s*:\s*(.+)""", RegexOption.IGNORE_CASE)
+        colonPattern.find(combined)?.groupValues?.getOrNull(1)?.trim()?.let {
+            return it.substringBefore("–").substringBefore("-").substringBefore("|").trim().ifBlank { it }
+        }
+
+        // Pattern 2: Address looks like it starts with a house number (digit + street)
+        // e.g., "123 Main St" or "45 Oak Ave Unit 3"
+        val addressPattern = Regex("""\b\d+\s+[A-Za-z].{5,60}(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Crt|Court|Cres|Crescent|Way|Lane|Pl|Place|Terrace|Trail|Pkwy|Hwy)\b.{0,40}""", RegexOption.IGNORE_CASE)
+        addressPattern.find(combined)?.value?.trim()?.let { return it.take(100) }
+
+        // Fallback: return the title as-is (or "Unknown Property")
+        return title.ifBlank { "Unknown Property" }
+    }
+
+    /**
+     * Extracts the listing status from a HouseSigma notification title/text.
+     * Returns a capitalised status string, e.g., "Sold", "Price Changed".
+     */
+    private fun extractHouseSigmaStatus(title: String, text: String): String {
+        val combined = "$title $text".lowercase()
+        return houseSigmaStatuses.firstOrNull { combined.contains(it) }
+            ?.split(" ")?.joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
+            ?: ""
     }
 }

@@ -5,13 +5,10 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.example.notificationexplorer.db.MessageEntity
-import com.lowagie.text.Document
-import com.lowagie.text.Element
-import com.lowagie.text.FontFactory
-import com.lowagie.text.Paragraph
-import com.lowagie.text.pdf.PdfWriter
+
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -44,6 +41,51 @@ object ExportUtils {
     private fun safeFileName(title: String): String =
         title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(60)
 
+    // ── TXT Export ────────────────────────────────────────────────────────────
+
+    fun exportChatAsTxt(context: Context, title: String, messages: List<MessageEntity>) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Generating TXT export…", Toast.LENGTH_SHORT).show()
+                }
+
+                val fileName = "WhatsApp Chat with ${safeFileName(title)}.txt"
+                val tempFile = File(context.cacheDir, fileName)
+                
+                val sdf = SimpleDateFormat("M/d/yy, h:mm a", Locale.getDefault())
+                val sb = java.lang.StringBuilder()
+                
+                for (msg in messages) {
+                    val dateStr = sdf.format(Date(msg.postTime))
+                    val sender = msg.sender ?: "Unknown"
+                    val content = when {
+                        !msg.messageText.isNullOrBlank() -> msg.messageText
+                        msg.isSticker -> "Sticker"
+                        msg.messageType == "IMAGE" -> "image omitted"
+                        msg.messageType == "VIDEO" -> "video omitted"
+                        msg.messageType == "AUDIO" -> "audio omitted"
+                        msg.messageType == "DOCUMENT" -> "document omitted"
+                        msg.messageType.startsWith("CALL_") -> "Call"
+                        else -> msg.messageType
+                    }
+                    sb.append("[$dateStr] $sender: $content\n")
+                }
+
+                tempFile.writeText(sb.toString())
+
+                withContext(Dispatchers.Main) {
+                    shareFile(context, tempFile, "text/plain", "Chat Export: $title")
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "TXT export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     // ── JSON Export ───────────────────────────────────────────────────────────
 
     fun exportChatAsJson(context: Context, title: String, messages: List<MessageEntity>) {
@@ -59,29 +101,21 @@ object ExportUtils {
                 val jsonArray = JSONArray()
                 for (msg in messages) {
                     jsonArray.put(JSONObject().apply {
-                        put("id",                msg.id)
-                        put("packageName",       msg.packageName)
-                        put("conversationTitle", msg.conversationTitle)
-                        put("sender",            msg.sender)
-                        put("senderPhone",       msg.senderPhone)
-                        put("messageText",       msg.messageText)
-                        put("messageType",       msg.messageType)
-                        put("timestamp",         msg.timestamp)
-                        put("postTime",          msg.postTime)
-                        put("isFromMe",          msg.isFromMe)
-                        put("isSticker",         msg.isSticker)
-                        put("replyToSender",     msg.replyToSender)
-                        put("replyToText",       msg.replyToText)
-                        put("reactions",         msg.reactions)
-                        put("deletionDetected",  msg.deletionDetected)
+                        put("sender",        msg.sender)
+                        put("senderPhone",   msg.senderPhone)
+                        put("messageText",   msg.messageText)
+                        put("timestamp",     msg.timestamp)
+                        put("postTime",      msg.postTime)
+                        put("replyToSender", msg.replyToSender)
+                        put("replyToText",   msg.replyToText)
+                        put("reactions",     msg.reactions)
                     })
                 }
 
                 val root = JSONObject().apply {
-                    put("chatTitle",   title)
-                    put("exportDate",  System.currentTimeMillis())
-                    put("messageCount", messages.size)
-                    put("messages",    jsonArray)
+                    put("chatTitle",  title)
+                    put("exportDate", System.currentTimeMillis())
+                    put("messages",   jsonArray)
                 }
 
                 tempFile.writeText(root.toString(4))
@@ -98,81 +132,126 @@ object ExportUtils {
         }
     }
 
-    // ── PDF Export ────────────────────────────────────────────────────────────
+    // ── Global JSON Export ────────────────────────────────────────────────────
 
-    fun exportChatAsPdf(context: Context, title: String, messages: List<MessageEntity>) {
+    fun exportAllChatsAsJson(context: Context, db: com.example.notificationexplorer.db.AppDatabase) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "Generating PDF…", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Generating Global JSON export…", Toast.LENGTH_SHORT).show()
                 }
 
-                val fileName = "Export_${safeFileName(title)}.pdf"
+                val messages = db.messageDao().getAll().first()
+                
+                val fileName = "Export_All_Chats.json"
                 val tempFile = File(context.cacheDir, fileName)
-                val dateFormat = SimpleDateFormat("dd/MM/yyyy, HH:mm", Locale.getDefault())
 
-                // Use standard Helvetica — guaranteed to be embedded and crash-free.
-                // Non-Latin characters are sanitised to safe ASCII escapes before adding.
-                val titleFont   = FontFactory.getFont(FontFactory.HELVETICA_BOLD, 18f)
-                val headerFont  = FontFactory.getFont(FontFactory.HELVETICA,      11f)
-                val senderFont  = FontFactory.getFont(FontFactory.HELVETICA_BOLD, 10f)
-                val messageFont = FontFactory.getFont(FontFactory.HELVETICA,      10f)
+                val rootArray = JSONArray()
+                
+                // Group by conversationTitle
+                val groupedMessages = messages.groupBy { it.conversationTitle ?: "Unknown" }
 
-                val document = Document()
-                PdfWriter.getInstance(document, FileOutputStream(tempFile))
-                document.open()
-
-                document.add(Paragraph(sanitizeForPdf("Chat export: $title"), titleFont).apply {
-                    alignment = Element.ALIGN_CENTER
-                    spacingAfter = 10f
-                })
-                document.add(Paragraph(
-                    sanitizeForPdf("Generated on ${dateFormat.format(Date())} · ${messages.size} messages"),
-                    headerFont
-                ).apply {
-                    alignment = Element.ALIGN_CENTER
-                    spacingAfter = 20f
-                })
-
-                for (msg in messages) {
-                    val dateStr = dateFormat.format(Date(msg.postTime))
-                    val sender  = if (msg.isFromMe) "Me" else (msg.sender ?: "Unknown")
-                    val body = when (msg.messageType.uppercase()) {
-                        "TEXT"     -> msg.messageText ?: ""
-                        "IMAGE"    -> "[Photo]"
-                        "VIDEO"    -> "[Video]"
-                        "AUDIO"    -> "[Audio message]"
-                        "DOCUMENT" -> "[Document: ${msg.messageText ?: ""}]"
-                        "STICKER"  -> "[Sticker]"
-                        "CALL_MISSED"         -> "[Missed call]"
-                        "CALL_INCOMING"       -> "[Incoming call]"
-                        "CALL_OUTGOING"       -> "[Outgoing call]"
-                        "CALL_VIDEO_MISSED"   -> "[Missed video call]"
-                        "CALL_VIDEO_INCOMING" -> "[Incoming video call]"
-                        "CALL_VIDEO_OUTGOING" -> "[Outgoing video call]"
-                        else -> "[${msg.messageType.lowercase()}]"
+                for ((threadTitle, threadMessages) in groupedMessages) {
+                    val jsonArray = JSONArray()
+                    for (msg in threadMessages) {
+                        jsonArray.put(JSONObject().apply {
+                            put("sender",        msg.sender)
+                            put("senderPhone",   msg.senderPhone)
+                            put("messageText",   msg.messageText)
+                            put("timestamp",     msg.timestamp)
+                            put("postTime",      msg.postTime)
+                            put("replyToSender", msg.replyToSender)
+                            put("replyToText",   msg.replyToText)
+                            put("reactions",     msg.reactions)
+                        })
                     }
 
-                    val p = Paragraph().apply { spacingAfter = 5f }
-                    p.add(com.lowagie.text.Chunk(sanitizeForPdf("$dateStr "), messageFont))
-                    p.add(com.lowagie.text.Chunk(sanitizeForPdf("$sender: "), senderFont))
-                    p.add(com.lowagie.text.Chunk(sanitizeForPdf(body), messageFont))
-                    document.add(p)
+                    rootArray.put(JSONObject().apply {
+                        put("chatTitle", threadTitle)
+                        put("messages",  jsonArray)
+                    })
                 }
 
-                document.close()
+                val root = JSONObject().apply {
+                    put("exportDate",  System.currentTimeMillis())
+                    put("totalThreads", groupedMessages.size)
+                    put("totalMessages", messages.size)
+                    put("threads",     rootArray)
+                }
+
+                tempFile.writeText(root.toString(4))
 
                 withContext(Dispatchers.Main) {
-                    shareFile(context, tempFile, "application/pdf", "Chat Export: $title")
+                    shareFile(context, tempFile, "application/json", "Global Chat Export")
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "PDF export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Global JSON export failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
+
+    // ── Folder JSON Export ────────────────────────────────────────────────────
+
+    fun exportFolderAsJson(context: Context, folderName: String, messages: List<MessageEntity>) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Generating $folderName export…", Toast.LENGTH_SHORT).show()
+                }
+
+                val fileName = "Export_${safeFileName(folderName)}.json"
+                val tempFile = File(context.cacheDir, fileName)
+
+                val rootArray = JSONArray()
+                val groupedMessages = messages.groupBy { it.conversationTitle ?: "Unknown" }
+
+                for ((threadTitle, threadMessages) in groupedMessages) {
+                    val jsonArray = JSONArray()
+                    for (msg in threadMessages) {
+                        jsonArray.put(JSONObject().apply {
+                            put("sender",        msg.sender)
+                            put("senderPhone",   msg.senderPhone)
+                            put("messageText",   msg.messageText)
+                            put("timestamp",     msg.timestamp)
+                            put("postTime",      msg.postTime)
+                            put("replyToSender", msg.replyToSender)
+                            put("replyToText",   msg.replyToText)
+                            put("reactions",     msg.reactions)
+                        })
+                    }
+
+                    rootArray.put(JSONObject().apply {
+                        put("chatTitle", threadTitle)
+                        put("messages",  jsonArray)
+                    })
+                }
+
+                val root = JSONObject().apply {
+                    put("folderName",  folderName)
+                    put("exportDate",  System.currentTimeMillis())
+                    put("totalThreads", groupedMessages.size)
+                    put("totalMessages", messages.size)
+                    put("threads",     rootArray)
+                }
+
+                tempFile.writeText(root.toString(4))
+
+                withContext(Dispatchers.Main) {
+                    shareFile(context, tempFile, "application/json", "$folderName Export")
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Folder export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+
 
     // ── Share helper ──────────────────────────────────────────────────────────
 

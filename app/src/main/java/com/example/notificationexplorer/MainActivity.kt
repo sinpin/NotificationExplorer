@@ -1,11 +1,17 @@
-package com.example.notificationexplorer
+﻿package com.example.notificationexplorer
 
+import android.Manifest
+import android.app.role.RoleManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -24,18 +30,30 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallMade
+import androidx.compose.material.icons.automirrored.filled.CallMissed
+import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.PriorityHigh
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CallMade
 import androidx.compose.material.icons.filled.CallMissed
 import androidx.compose.material.icons.filled.CallReceived
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NotificationsOff
@@ -66,6 +84,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +101,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -108,6 +128,27 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        
+        // Run database maintenance on startup
+        val db = AppDatabase.getInstance(applicationContext)
+        val scope = kotlinx.coroutines.MainScope()
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val titles = db.messageDao().getAllUniqueTitles()
+                for (oldTitle in titles) {
+                    val clean = ChatUtils.cleanConversationTitle(oldTitle)
+                    if (clean != null && clean != oldTitle) {
+                        android.util.Log.d("Maintenance", "Merging thread: '${ChatUtils.escapeString(oldTitle)}' -> '$clean'")
+                        db.messageDao().updateConversationTitle(oldTitle, clean)
+                    }
+                }
+                db.messageDao().deduplicate()
+                db.messageDao().cleanupDuplicateCalls()
+            } catch (e: Exception) {
+                android.util.Log.e("Maintenance", "Error during startup maintenance", e)
+            }
+        }
+
         setContent {
             AppTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -117,12 +158,64 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
-
-// ── Navigation ────────────────────────────────────────────────────────────────
-
 @Composable
 fun AppNavHost() {
     val navController = rememberNavController()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    
+    val roleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+        onResult = { /* role result handled silently */ }
+    )
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+        onResult = { permissions ->
+            kotlinx.coroutines.MainScope().launch {
+                if (permissions[Manifest.permission.READ_CALL_LOG] == true) {
+                    CallLogSyncManager.syncAllCalls(context)
+                }
+                if (permissions[Manifest.permission.READ_SMS] == true) {
+                    SmsSyncManager.syncSmsMessages(context)
+                }
+            }
+        }
+    )
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleManager = context.getSystemService(RoleManager::class.java)
+            if (roleManager != null) {
+                if (!roleManager.isRoleHeld(RoleManager.ROLE_SMS)) {
+                    val smsIntent = roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS)
+                    roleLauncher.launch(smsIntent)
+                }
+                if (!roleManager.isRoleHeld(RoleManager.ROLE_DIALER)) {
+                    val dialerIntent = roleManager.createRequestRoleIntent(RoleManager.ROLE_DIALER)
+                    roleLauncher.launch(dialerIntent)
+                }
+            }
+        }
+        val permissionsToRequest = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+            permissionsToRequest.add(Manifest.permission.READ_CALL_LOG)
+        } else {
+            kotlinx.coroutines.MainScope().launch {
+                CallLogSyncManager.syncAllCalls(context)
+            }
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            permissionsToRequest.add(Manifest.permission.READ_SMS)
+        } else {
+            kotlinx.coroutines.MainScope().launch {
+                SmsSyncManager.syncSmsMessages(context)
+            }
+        }
+        if (permissionsToRequest.isNotEmpty()) {
+            permissionLauncher.launch(permissionsToRequest.toTypedArray())
+        }
+    }
+
     NavHost(navController = navController, startDestination = "home") {
         composable("home") {
             HomeScreen(navController)
@@ -146,14 +239,24 @@ fun AppNavHost() {
         }
     }
 }
-
-// ── Home Screen (Folders Dashboard) ──────────────────────────────────────────
+data class FolderItemData(
+    val name: String,
+    val chatCount: Int,
+    val unreadCount: Int,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val color: Color,
+    val lastTime: Long,
+    val onClick: () -> Unit,
+    val onClearClick: (() -> Unit)? = null,
+    val onExportJsonClick: (() -> Unit)? = null
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(navController: NavHostController) {
     val context = LocalContext.current
     val db = remember { AppDatabase.getInstance(context) }
+    val scope = rememberCoroutineScope()
 
     val summaries by remember { db.messageDao().getConversationSummaries() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
@@ -184,31 +287,212 @@ fun HomeScreen(navController: NavHostController) {
     val unreadCallCount by remember { db.messageDao().getUnreadCallCount() }
         .collectAsStateWithLifecycle(initialValue = 0)
 
-    val whatsappChats = summaries.filter { it.packageName == "com.whatsapp" }
-    val whatsappBizChats = summaries.filter { it.packageName == "com.whatsapp.w4b" }
+    val blockedCallCount by remember { db.messageDao().getBlockedCallCount() }
+        .collectAsStateWithLifecycle(initialValue = 0)
+
+    val unreadBlockedCallCount by remember { db.messageDao().getUnreadBlockedCallCount() }
+        .collectAsStateWithLifecycle(initialValue = 0)
+        
+    val importantSummaries by remember { db.messageDao().getImportantConversationSummaries() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val whatsappChats = summaries.filter { it.packageName in listOf("com.whatsapp", "com.whatsapp.w4b") }
+    val gmailChats = summaries.filter { it.packageName == "com.google.android.gm" }
+    val teamsChats = summaries.filter { it.packageName == "com.microsoft.teams" }
+    val outlookChats = summaries.filter { it.packageName == "com.microsoft.office.outlook" }
     val smsChats = summaries.filter {
         it.packageName in listOf("com.google.android.apps.messaging", "com.android.messaging", "com.samsung.android.messaging")
     }
     val telegramChats = summaries.filter {
         it.packageName in listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus")
     }
+    val facebookChats = summaries.filter {
+        it.packageName in listOf("com.facebook.orca", "com.facebook.mlite")
+    }
+    val fongoChats = summaries.filter { it.packageName == "com.fongo.dellvoice" }
+    val textFreeChats = summaries.filter {
+        it.packageName in listOf("com.pinger.textfree", "com.pinger.textfree.call")
+    }
+    val houseSigmaChats = summaries.filter { it.packageName == "com.housesigma.android" }
     val otherChats = summaries.filter {
         it.packageName !in listOf(
             "com.whatsapp", "com.whatsapp.w4b",
             "com.google.android.apps.messaging", "com.android.messaging", "com.samsung.android.messaging",
             "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus",
             "com.google.android.dialer", "com.android.phone",
-            "com.samsung.android.incallui", "com.oneplus.dialer", "com.motorola.incallui"
+            "com.samsung.android.incallui", "com.oneplus.dialer", "com.motorola.incallui",
+            "com.google.android.gm", "com.microsoft.teams", "com.microsoft.office.outlook",
+            "com.facebook.orca", "com.facebook.mlite",
+            "com.fongo.dellvoice", "com.pinger.textfree", "com.pinger.textfree.call",
+            "com.housesigma.android"
         )
     }
+
+    // Helper: latest timestamp across a group of summaries
+    fun latestTime(group: List<ConversationSummary>) = group.maxOfOrNull { it.lastTime } ?: 0L
+
+    // Build a list of all folders with their latest timestamp so we can sort them
+    val allFolders = buildList<FolderItemData> {
+        add(FolderItemData(
+            name = "WhatsApp", chatCount = whatsappChats.size,
+            unreadCount = whatsappChats.sumOf { it.cnt },
+            icon = Icons.AutoMirrored.Filled.Chat, color = Color(0xFF25D366),
+            lastTime = latestTime(whatsappChats),
+            onClick = { navController.navigate("folder/whatsapp") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { whatsappChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.whatsapp", "com.whatsapp.w4b")).first(); ExportUtils.exportFolderAsJson(context, "WhatsApp", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Gmail", chatCount = gmailChats.size,
+            unreadCount = gmailChats.sumOf { it.cnt },
+            icon = Icons.Default.Apps, color = Color(0xFFEA4335),
+            lastTime = latestTime(gmailChats),
+            onClick = { navController.navigate("folder/gmail") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { gmailChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.google.android.gm")).first(); ExportUtils.exportFolderAsJson(context, "Gmail", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Teams", chatCount = teamsChats.size,
+            unreadCount = teamsChats.sumOf { it.cnt },
+            icon = Icons.Default.Apps, color = Color(0xFF4B53BC),
+            lastTime = latestTime(teamsChats),
+            onClick = { navController.navigate("folder/teams") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { teamsChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.microsoft.teams")).first(); ExportUtils.exportFolderAsJson(context, "Teams", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Outlook", chatCount = outlookChats.size,
+            unreadCount = outlookChats.sumOf { it.cnt },
+            icon = Icons.Default.Apps, color = Color(0xFF0078D4),
+            lastTime = latestTime(outlookChats),
+            onClick = { navController.navigate("folder/outlook") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { outlookChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.microsoft.office.outlook")).first(); ExportUtils.exportFolderAsJson(context, "Outlook", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Text Messages", chatCount = smsChats.size,
+            unreadCount = smsChats.sumOf { it.cnt },
+            icon = Icons.Default.Sms, color = Color(0xFF1A73E8),
+            lastTime = latestTime(smsChats),
+            onClick = { navController.navigate("folder/sms") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { smsChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.google.android.apps.messaging", "com.android.messaging", "com.samsung.android.messaging")).first(); ExportUtils.exportFolderAsJson(context, "Text Messages", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Telegram", chatCount = telegramChats.size,
+            unreadCount = telegramChats.sumOf { it.cnt },
+            icon = Icons.AutoMirrored.Filled.Send, color = Color(0xFF24A1DE),
+            lastTime = latestTime(telegramChats),
+            onClick = { navController.navigate("folder/telegram") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { telegramChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus")).first(); ExportUtils.exportFolderAsJson(context, "Telegram", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Facebook Messenger", chatCount = facebookChats.size,
+            unreadCount = facebookChats.sumOf { it.cnt },
+            icon = Icons.AutoMirrored.Filled.Chat, color = Color(0xFF0099FF),
+            lastTime = latestTime(facebookChats),
+            onClick = { navController.navigate("folder/facebook") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { facebookChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.facebook.orca", "com.facebook.mlite")).first(); ExportUtils.exportFolderAsJson(context, "Facebook Messenger", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Fongo", chatCount = fongoChats.size,
+            unreadCount = fongoChats.sumOf { it.cnt },
+            icon = Icons.Default.Phone, color = Color(0xFFEF5350),
+            lastTime = latestTime(fongoChats),
+            onClick = { navController.navigate("folder/fongo") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { fongoChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.fongo.dellvoice")).first(); ExportUtils.exportFolderAsJson(context, "Fongo", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "TextFree", chatCount = textFreeChats.size,
+            unreadCount = textFreeChats.sumOf { it.cnt },
+            icon = Icons.Default.Chat, color = Color(0xFF8E24AA),
+            lastTime = latestTime(textFreeChats),
+            onClick = { navController.navigate("folder/textfree") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { textFreeChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.pinger.textfree", "com.pinger.textfree.call")).first(); ExportUtils.exportFolderAsJson(context, "TextFree", msgs) } }
+        ))
+        // Calls uses its own count, give it the most recent call timestamp placeholder
+        add(FolderItemData(
+            name = "Calls", chatCount = callCount,
+            unreadCount = unreadCallCount,
+            icon = Icons.Default.Call, color = Color(0xFFE53935),
+            lastTime = 0L, // will be shown but sorted by its actual time when data is loaded
+            onClick = { navController.navigate("folder/calls") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { db.messageDao().clearAllCalls() } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getAllCalls().first(); ExportUtils.exportFolderAsJson(context, "Calls", msgs) } }
+        ))
+        add(FolderItemData(
+            name = "Blocked", chatCount = blockedCallCount,
+            unreadCount = unreadBlockedCallCount,
+            icon = Icons.Default.Block, color = Color(0xFF424242),
+            lastTime = 0L,
+            onClick = { navController.navigate("folder/blocked") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { db.messageDao().clearBlockedCalls() } }
+        ))
+        if (houseSigmaChats.isNotEmpty()) add(FolderItemData(
+            name = "HouseSigma", chatCount = houseSigmaChats.size,
+            unreadCount = houseSigmaChats.sumOf { it.cnt },
+            icon = Icons.Default.Business, color = Color(0xFF5C6BC0),
+            lastTime = latestTime(houseSigmaChats),
+            onClick = { navController.navigate("folder/housesigma") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { houseSigmaChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val msgs = db.messageDao().getMessagesForPackages(listOf("com.housesigma.android")).first(); ExportUtils.exportFolderAsJson(context, "HouseSigma", msgs) } }
+        ))
+        if (otherChats.isNotEmpty()) add(FolderItemData(
+            name = "Other Apps", chatCount = otherChats.size,
+            unreadCount = otherChats.sumOf { it.cnt },
+            icon = Icons.Default.Apps, color = Color(0xFF607D8B),
+            lastTime = latestTime(otherChats),
+            onClick = { navController.navigate("folder/other") },
+            onClearClick = { scope.launch(kotlinx.coroutines.Dispatchers.IO) { otherChats.forEach { db.messageDao().clearConversation(it.conversationTitle, it.packageName) } } },
+            onExportJsonClick = { scope.launch { val knownPackages = listOf("com.whatsapp", "com.whatsapp.w4b", "com.google.android.apps.messaging", "com.android.messaging", "com.samsung.android.messaging", "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus", "com.google.android.dialer", "com.android.phone", "com.samsung.android.incallui", "com.oneplus.dialer", "com.motorola.incallui", "com.google.android.gm", "com.microsoft.teams", "com.facebook.orca", "com.facebook.mlite", "com.fongo.dellvoice", "com.pinger.textfree", "com.pinger.textfree.call", "com.housesigma.android"); val msgs = db.messageDao().getMessagesExcludingPackages(knownPackages).first(); ExportUtils.exportFolderAsJson(context, "Other Apps", msgs) } }
+        ))
+    }.sortedByDescending { it.lastTime }
+
+    var showMenu by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var globalQuery by remember { mutableStateOf("") }
+    val globalSearchResults by remember(globalQuery) {
+        if (globalQuery.isBlank()) db.messageDao().search("")
+        else db.messageDao().search(globalQuery)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Notification Explorer", color = Color.White, fontWeight = FontWeight.Bold) },
                 actions = {
-                    IconButton(onClick = { navController.navigate("import") }) {
-                        Icon(Icons.Default.Add, "Import Chat", tint = Color.White)
+                    IconButton(onClick = { showSearch = !showSearch }) {
+                        Icon(Icons.Default.Search, "Search", tint = Color.White)
+                    }
+                    Box {
+                        IconButton(onClick = { showMenu = true }) {
+                            Icon(Icons.Default.MoreVert, "More options", tint = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showMenu,
+                            onDismissRequest = { showMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Import Chat Backup") },
+                                onClick = {
+                                    showMenu = false
+                                    navController.navigate("import")
+                                },
+                                leadingIcon = { Icon(Icons.Default.Add, null) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Export All as JSON") },
+                                onClick = {
+                                    showMenu = false
+                                    ExportUtils.exportAllChatsAsJson(context, db)
+                                },
+                                leadingIcon = { Icon(Icons.Default.Save, null) }
+                            )
+                        }
                     }
                 },
                 modifier = Modifier.background(
@@ -226,7 +510,6 @@ fun HomeScreen(navController: NavHostController) {
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // ── Listener banner ───────────────────────────────────────────────
             if (!listenerEnabled) {
                 StatusBanner(
                     title = "Notification access is OFF",
@@ -255,106 +538,97 @@ fun HomeScreen(navController: NavHostController) {
                     }
                 )
             }
-
-            // Stats row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    "${summaries.map { "${it.packageName}_${it.conversationTitle}" }.distinct().size} active threads",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    "$totalCount total messages",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (listenerConnected) {
-                    Text(
-                        "● Live Recording",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = WAGreen,
-                        fontWeight = FontWeight.Bold
+            androidx.compose.animation.AnimatedVisibility(visible = showSearch) {
+                OutlinedTextField(
+                    value = globalQuery,
+                    onValueChange = { globalQuery = it },
+                    placeholder = { Text("Search all foldersÃ¢â‚¬Â¦", style = MaterialTheme.typography.bodyMedium) },
+                    leadingIcon = { Icon(Icons.Default.Search, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                    trailingIcon = {
+                        if (globalQuery.isNotBlank()) {
+                            IconButton(onClick = { globalQuery = "" }) {
+                                Icon(Icons.Default.Close, "Clear search", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = WAGreen,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
                     )
-                }
+                )
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Folders list
-            LazyColumn(
+            if (globalQuery.isNotBlank()) {
+                if (globalSearchResults.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            "No results for \"$globalQuery\"",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(globalSearchResults, key = { it.id }) { msg ->
+                            MessageSearchResultRow(
+                                message = msg,
+                                onClick = {
+                                    val safeTitle = if (msg.conversationTitle.isNullOrBlank()) "__EMPTY__" else msg.conversationTitle
+                                    navController.navigate("chat/${Uri.encode(msg.packageName)}/${Uri.encode(safeTitle)}")
+                                }
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 74.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                        }
+                    }
+                }
+            } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                item {
-                    FolderCard(
-                        name = "WhatsApp",
-                        chatCount = whatsappChats.size,
-                        unreadCount = whatsappChats.sumOf { it.cnt },
-                        icon = Icons.Default.Chat,
-                        color = Color(0xFF25D366),
-                        onClick = { navController.navigate("folder/whatsapp") }
-                    )
-                }
-                item {
-                    FolderCard(
-                        name = "WhatsApp Business",
-                        chatCount = whatsappBizChats.size,
-                        unreadCount = whatsappBizChats.sumOf { it.cnt },
-                        icon = Icons.Default.Business,
-                        color = Color(0xFF075E54),
-                        onClick = { navController.navigate("folder/whatsapp_biz") }
-                    )
-                }
-                item {
-                    FolderCard(
-                        name = "Text Messages",
-                        chatCount = smsChats.size,
-                        unreadCount = smsChats.sumOf { it.cnt },
-                        icon = Icons.Default.Sms,
-                        color = Color(0xFF1A73E8),
-                        onClick = { navController.navigate("folder/sms") }
-                    )
-                }
-                item {
-                    FolderCard(
-                        name = "Telegram",
-                        chatCount = telegramChats.size,
-                        unreadCount = telegramChats.sumOf { it.cnt },
-                        icon = Icons.Default.Send,
-                        color = Color(0xFF24A1DE),
-                        onClick = { navController.navigate("folder/telegram") }
-                    )
-                }
-                item {
-                    FolderCard(
-                        name        = "Calls",
-                        chatCount   = callCount,
-                        unreadCount = unreadCallCount,
-                        icon        = Icons.Default.Call,
-                        color       = Color(0xFFE53935),
-                        onClick     = { navController.navigate("folder/calls") }
-                    )
-                }
-                if (otherChats.isNotEmpty()) {
+                // Important folder always first (pinned)
+                if (importantSummaries.isNotEmpty()) {
                     item {
                         FolderCard(
-                            name = "Other Apps",
-                            chatCount = otherChats.size,
-                            unreadCount = otherChats.sumOf { it.cnt },
-                            icon = Icons.Default.Apps,
-                            color = Color(0xFF607D8B),
-                            onClick = { navController.navigate("folder/other") }
+                            name = "Important",
+                            chatCount = importantSummaries.size,
+                            unreadCount = importantSummaries.sumOf { it.cnt },
+                            icon = Icons.Default.PriorityHigh,
+                            color = Color(0xFFFFB300),
+                            isHighlighted = true,
+                            onClick = { navController.navigate("folder/important") },
+                            onClearClick = null
                         )
                     }
                 }
+                // All other folders sorted by most recent message
+                items(count = allFolders.size, key = { allFolders[it].name }) { index ->
+                    val folder = allFolders[index]
+                    FolderCard(
+                        name = folder.name,
+                        chatCount = folder.chatCount,
+                        unreadCount = folder.unreadCount,
+                        icon = folder.icon,
+                        color = folder.color,
+                        onClick = folder.onClick,
+                        onClearClick = folder.onClearClick,
+                        onExportJsonClick = folder.onExportJsonClick
+                    )
+                }
             }
+            } // end else (not searching)
         }
     }
 }
@@ -366,39 +640,45 @@ fun FolderCard(
     unreadCount: Int,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     color: Color,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onClearClick: (() -> Unit)? = null,
+    onExportJsonClick: (() -> Unit)? = null,
+    isHighlighted: Boolean = false
 ) {
+    var showMenu by remember { mutableStateOf(false) }
+
     Card(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .height(100.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        shape = RoundedCornerShape(16.dp)
+            .height(130.dp),
+        colors = CardDefaults.cardColors(containerColor = if (isHighlighted) color.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isHighlighted) 8.dp else 2.dp),
+        shape = RoundedCornerShape(24.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
                 modifier = Modifier
-                    .size(54.dp)
-                    .clip(CircleShape)
-                    .background(color.copy(alpha = 0.15f)),
-                contentAlignment = Alignment.Center
+                    .fillMaxSize()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.Start
             ) {
-                Icon(
-                    icon,
-                    contentDescription = null,
-                    tint = color,
-                    modifier = Modifier.size(28.dp)
-                )
-            }
-            Spacer(Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(color.copy(alpha = 0.2f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        icon,
+                        contentDescription = null,
+                        tint = color,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
                 Text(
                     name,
                     style = MaterialTheme.typography.titleMedium,
@@ -407,16 +687,50 @@ fun FolderCard(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "$chatCount conversations",
-                    style = MaterialTheme.typography.bodyMedium,
+                    "$chatCount threads",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            
+            // Menu Icon
+            Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                IconButton(onClick = { showMenu = true }) {
+                    Icon(Icons.Default.MoreVert, "Folder options", modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false }
+                ) {
+                    if (onClearClick != null) {
+                        DropdownMenuItem(
+                            text = { Text("Clear Folder") },
+                            onClick = {
+                                showMenu = false
+                                onClearClick()
+                            }
+                        )
+                    }
+                    if (onExportJsonClick != null) {
+                        DropdownMenuItem(
+                            text = { Text("Export Folder (JSON)") },
+                            onClick = {
+                                showMenu = false
+                                onExportJsonClick()
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Unread Badge
             if (unreadCount > 0) {
                 Badge(
-                    containerColor = WAGreen,
+                    containerColor = if (isHighlighted) Color.Red else WAGreen,
                     contentColor = Color.White,
-                    modifier = Modifier.padding(end = 8.dp)
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
                 ) {
                     Text(
                         if (unreadCount > 99) "99+" else unreadCount.toString(),
@@ -428,8 +742,6 @@ fun FolderCard(
     }
 }
 
-// ── Folder Screen (Chats List) ───────────────────────────────────────────────
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FolderScreen(folderType: String, navController: NavHostController) {
@@ -439,10 +751,16 @@ fun FolderScreen(folderType: String, navController: NavHostController) {
 
     val packageNames = remember(folderType) {
         when (folderType) {
-            "whatsapp" -> listOf("com.whatsapp")
-            "whatsapp_biz" -> listOf("com.whatsapp.w4b")
+            "whatsapp" -> listOf("com.whatsapp", "com.whatsapp.w4b")
+            "gmail" -> listOf("com.google.android.gm")
+            "teams" -> listOf("com.microsoft.teams")
+            "outlook" -> listOf("com.microsoft.office.outlook")
             "sms" -> listOf("com.google.android.apps.messaging", "com.android.messaging", "com.samsung.android.messaging")
             "telegram" -> listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus")
+            "facebook" -> listOf("com.facebook.orca", "com.facebook.mlite")
+            "fongo" -> listOf("com.fongo.dellvoice")
+            "textfree" -> listOf("com.pinger.textfree", "com.pinger.textfree.call")
+            "housesigma" -> listOf("com.housesigma.android")
             else -> emptyList()
         }
     }
@@ -450,6 +768,8 @@ fun FolderScreen(folderType: String, navController: NavHostController) {
     val summaries by remember(folderType, packageNames) {
         when (folderType) {
             "calls" -> db.messageDao().getCallConversationSummaries()
+            "blocked" -> db.messageDao().getBlockedConversationSummaries()
+            "important" -> db.messageDao().getImportantConversationSummaries()
             "other" -> db.messageDao().getOtherConversationSummaries()
             else    -> db.messageDao().getConversationSummariesForPackage(packageNames)
         }
@@ -458,6 +778,33 @@ fun FolderScreen(folderType: String, navController: NavHostController) {
     var searchActive by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     
+    // Message search results for the entire folder
+    val messageSearchResults by remember(query, folderType, packageNames) {
+        if (query.isBlank()) {
+            kotlinx.coroutines.flow.flowOf(emptyList<MessageEntity>())
+        } else {
+            when (folderType) {
+                "calls" -> db.messageDao().searchInCalls(query)
+                "blocked" -> db.messageDao().searchInBlockedCalls(query)
+                "important" -> db.messageDao().searchInImportant(query)
+                "other" -> db.messageDao().searchExcludingPackages(
+                    listOf(
+                        "com.whatsapp", "com.whatsapp.w4b",
+                        "com.google.android.apps.messaging", "com.android.messaging", "com.samsung.android.messaging",
+                        "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus",
+                        "com.google.android.dialer", "com.android.phone",
+                        "com.samsung.android.incallui", "com.oneplus.dialer", "com.motorola.incallui",
+                        "com.google.android.gm", "com.microsoft.teams", "com.microsoft.office.outlook",
+                        "com.facebook.orca", "com.facebook.mlite",
+                        "com.fongo.dellvoice", "com.pinger.textfree", "com.pinger.textfree.call",
+                        "com.housesigma.android"
+                    ), query
+                )
+                else -> db.messageDao().searchInPackages(packageNames, query)
+            }
+        }
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
     val filteredSummaries = remember(summaries, query) {
         if (query.isBlank()) summaries
         else summaries.filter {
@@ -503,9 +850,15 @@ fun FolderScreen(folderType: String, navController: NavHostController) {
                         if (!searchActive) {
                             Text(
                                 text = when (folderType) {
-                                    "whatsapp"     -> "WhatsApp Chats"
-                                    "whatsapp_biz" -> "WhatsApp Business Chats"
+                                    "whatsapp"     -> "WhatsApp"
+                                    "gmail"        -> "Gmail"
+                                    "teams"        -> "Teams"
+                                    "outlook"      -> "Outlook"
                                     "sms"          -> "Text Messages"
+                                    "telegram"     -> "Telegram"
+                                    "facebook"     -> "Facebook Messenger"
+                                    "fongo"        -> "Fongo"
+                                    "textfree"     -> "TextFree"
                                     "calls"        -> "Calls"
                                     else           -> "Other Notifications"
                                 },
@@ -556,7 +909,7 @@ fun FolderScreen(folderType: String, navController: NavHostController) {
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        placeholder = { Text("Search chats…") },
+                        placeholder = { Text("Search chatsÃ¢â‚¬Â¦") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -581,63 +934,84 @@ fun FolderScreen(folderType: String, navController: NavHostController) {
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (filteredSummaries.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        if (query.isNotBlank()) "No results found for \"$query\""
-                        else "No conversations captured in this folder yet.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
+            if (query.isNotBlank()) {
+                if (messageSearchResults.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            "No messages found matching \"$query\"",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(messageSearchResults, key = { it.id }) { msg ->
+                            MessageSearchResultRow(
+                                message = msg,
+                                onClick = {
+                                    val safeTitle = if (msg.conversationTitle.isNullOrBlank()) "__EMPTY__" else msg.conversationTitle
+                                    navController.navigate("chat/${Uri.encode(msg.packageName)}/${Uri.encode(safeTitle)}")
+                                }
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 74.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                        }
+                    }
                 }
             } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(filteredSummaries, key = { "${it.packageName}_${it.conversationTitle ?: "null"}" }) { s ->
-                        ConversationRow(
-                            summary = s,
-                            onClick = {
-                                val safeTitle = if (s.conversationTitle.isNullOrBlank()) "__EMPTY__" else s.conversationTitle
-                                navController.navigate("chat/${Uri.encode(s.packageName)}/${Uri.encode(safeTitle)}")
-                            },
-                            onClearClick = {
-                                scope.launch {
-                                    db.messageDao().clearConversation(s.conversationTitle, s.packageName)
-                                    val now = System.currentTimeMillis()
-                                    db.messageDao().insert(MessageEntity(
-                                        packageName = s.packageName,
-                                        conversationTitle = s.conversationTitle,
-                                        sender = null,
-                                        messageText = "Messages cleared",
-                                        messageType = "SYSTEM",
-                                        mediaPath = null,
-                                        timestamp = now,
-                                        notificationKey = null,
-                                        postTime = now,
-                                        dedupeKey = "CLEAR_${s.conversationTitle}_$now",
-                                        isReadMessage = true
-                                    ))
-                                }
-                            },
-                            onDeleteClick = {
-                                conversationToDelete = s
-                            },
-                            onExportJsonClick = {
-                                scope.launch {
-                                    val msgs = db.messageDao().getMessagesForConversation(s.conversationTitle, s.packageName).first()
-                                    ExportUtils.exportChatAsJson(context, s.conversationTitle ?: "Unknown", msgs)
-                                }
-                            },
-                            onExportPdfClick = {
-                                scope.launch {
-                                    val msgs = db.messageDao().getMessagesForConversation(s.conversationTitle, s.packageName).first()
-                                    ExportUtils.exportChatAsPdf(context, s.conversationTitle ?: "Unknown", msgs)
-                                }
-                            }
+                if (summaries.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            "No conversations captured in this folder yet.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(start = 74.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(filteredSummaries, key = { "${it.packageName}_${it.conversationTitle ?: "null"}" }) { s ->
+                            ConversationRow(
+                                summary = s,
+                                onClick = {
+                                    val safeTitle = if (s.conversationTitle.isNullOrBlank()) "__EMPTY__" else s.conversationTitle
+                                    navController.navigate("chat/${Uri.encode(s.packageName)}/${Uri.encode(safeTitle)}")
+                                },
+                                onClearClick = {
+                                    scope.launch {
+                                        db.messageDao().clearConversation(s.conversationTitle, s.packageName)
+                                        val now = System.currentTimeMillis()
+                                        db.messageDao().insert(MessageEntity(
+                                            packageName = s.packageName,
+                                            conversationTitle = s.conversationTitle,
+                                            sender = null,
+                                            messageText = "Messages cleared",
+                                            messageType = "SYSTEM",
+                                            mediaPath = null,
+                                            timestamp = now,
+                                            notificationKey = null,
+                                            postTime = now,
+                                            dedupeKey = "CLEAR_${s.conversationTitle}_$now",
+                                            isReadMessage = true
+                                        ))
+                                    }
+                                },
+                                onDeleteClick = {
+                                    conversationToDelete = s
+                                },
+                                onExportJsonClick = {
+                                    scope.launch {
+                                        val msgs = db.messageDao().getMessagesForConversation(s.conversationTitle, s.packageName).first()
+                                        ExportUtils.exportChatAsJson(context, s.conversationTitle ?: "Unknown", msgs)
+                                    }
+                                }
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 74.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                        }
                     }
                 }
             }
@@ -651,8 +1025,7 @@ fun ConversationRow(
     onClick: () -> Unit,
     onClearClick: () -> Unit,
     onDeleteClick: () -> Unit,
-    onExportJsonClick: () -> Unit,
-    onExportPdfClick: () -> Unit
+    onExportJsonClick: () -> Unit
 ) {
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val dateFmt = remember { SimpleDateFormat("dd/MM/yy", Locale.getDefault()) }
@@ -700,12 +1073,15 @@ fun ConversationRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                val isCall = summary.lastText?.startsWith("CALL_") == true
+                val isCall = summary.lastMessageType?.startsWith("CALL_") == true
                 val callText = if (isCall) {
-                    when (summary.lastText) {
+                    when (summary.lastMessageType) {
                         "CALL_MISSED", "CALL_VIDEO_MISSED" -> "Missed Call"
                         "CALL_INCOMING", "CALL_VIDEO_INCOMING" -> "Incoming Call"
                         "CALL_OUTGOING", "CALL_VIDEO_OUTGOING" -> "Outgoing Call"
+                        "CALL_ONGOING", "CALL_VIDEO_ONGOING" -> "Ongoing Call"
+                        "CALL_BLOCKED" -> "Blocked Call"
+                        "CALL_REJECTED" -> "Rejected Call"
                         else -> "Call"
                     }
                 } else {
@@ -714,13 +1090,15 @@ fun ConversationRow(
                 
                 Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                     if (isCall) {
-                        val isMissed = summary.lastText?.contains("MISSED") == true
+                        val isMissed = summary.lastMessageType?.contains("MISSED") == true
+                        val isBlocked = summary.lastMessageType?.contains("BLOCKED") == true || summary.lastMessageType?.contains("REJECTED") == true
                         val callIcon = when {
-                            isMissed -> Icons.Default.CallMissed
-                            summary.lastText?.contains("OUTGOING") == true -> Icons.Default.CallMade
-                            else -> Icons.Default.CallReceived
+                            isBlocked -> Icons.Default.Block
+                            isMissed -> Icons.AutoMirrored.Filled.CallMissed
+                            summary.lastMessageType?.contains("OUTGOING") == true -> Icons.AutoMirrored.Filled.CallMade
+                            else -> Icons.AutoMirrored.Filled.CallReceived
                         }
-                        val callColor = if (isMissed) Color.Red else WAGreen
+                        val callColor = if (isMissed || isBlocked) Color.Red else if (summary.lastMessageType?.contains("OUTGOING") == true) Color(0xFF1E88E5) else WAGreen
                         Icon(callIcon, contentDescription = null, tint = callColor, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                     }
@@ -773,10 +1151,6 @@ fun ConversationRow(
                                 text = { Text("Export as JSON") },
                                 onClick = { showMenu = false; onExportJsonClick() }
                             )
-                            DropdownMenuItem(
-                                text = { Text("Export as PDF") },
-                                onClick = { showMenu = false; onExportPdfClick() }
-                            )
                         }
                     }
                 }
@@ -784,8 +1158,6 @@ fun ConversationRow(
         }
     }
 }
-
-// ── General Components & Banners ─────────────────────────────────────────────
 
 @Composable
 private fun StatusBanner(
@@ -838,8 +1210,6 @@ private fun StatusBanner(
     }
 }
 
-// ── Utilities ─────────────────────────────────────────────────────────────────
-
 private fun isListenerEnabled(context: android.content.Context): Boolean =
     NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 
@@ -847,3 +1217,56 @@ private fun isBatteryOptimizationIgnored(context: android.content.Context): Bool
     val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
     return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
+
+@Composable
+fun MessageSearchResultRow(
+    message: MessageEntity,
+    onClick: () -> Unit
+) {
+    val dateFmt = remember { SimpleDateFormat("dd/MM/yy HH:mm", Locale.getDefault()) }
+    val timeStr = dateFmt.format(Date(message.postTime))
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AvatarCircle(name = message.sender ?: "Unknown", size = 50.dp)
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    message.sender ?: "Unknown",
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    timeStr,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = WAGray
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                message.messageText ?: "Media/Unknown",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+
+

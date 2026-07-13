@@ -179,9 +179,89 @@ object ChatExportParser {
     fun parse(context: Context, uri: Uri, fileName: String?): ParsedChat {
         Log.i(TAG, "Parsing file: $fileName")
         val isZip = fileName?.endsWith(".zip", ignoreCase = true) == true
-        val result = if (isZip) parseZip(context, uri, fileName) else parseTxt(context, uri, fileName)
+        val isJson = fileName?.endsWith(".json", ignoreCase = true) == true
+        val result = if (isZip) parseZip(context, uri, fileName)
+        else if (isJson) parseJson(context, uri, fileName)
+        else parseTxt(context, uri, fileName)
         Log.i(TAG, "Parsed ${result.messages.size} messages from $fileName")
         return result
+    }
+
+    private fun parseJson(context: Context, uri: Uri, fileName: String?): ParsedChat {
+        Log.i(TAG, "Parsing as JSON: $fileName")
+        val jsonStr = context.contentResolver.openInputStream(uri)?.use { input ->
+            input.bufferedReader(Charsets.UTF_8).readText()
+        } ?: "{}"
+        
+        return try {
+            val root = org.json.JSONObject(jsonStr)
+            val title = root.optString("chatTitle", null) 
+                ?: root.optString("name", null) 
+                ?: fileName ?: "Imported Chat"
+            
+            val messages = mutableListOf<ParsedMessage>()
+            val participants = mutableSetOf<String>()
+            
+            val msgsArray = root.optJSONArray("messages")
+            if (msgsArray != null) {
+                for (i in 0 until msgsArray.length()) {
+                    val msgObj = msgsArray.optJSONObject(i) ?: continue
+                    val sender = msgObj.optString("sender", null) 
+                        ?: msgObj.optString("from", null) 
+                        ?: "Unknown"
+                    
+                    // Sometimes 'text' in Telegram is an array of format entities, just extract string loosely if needed.
+                    // For now, optString handles primitives.
+                    var text = msgObj.optString("messageText", null)
+                    if (text.isNullOrBlank()) {
+                        val textRaw = msgObj.opt("text")
+                        if (textRaw is String) {
+                            text = textRaw
+                        } else if (textRaw is org.json.JSONArray) {
+                            // Extract plain string from formatted text parts
+                            val sb = StringBuilder()
+                            for (j in 0 until textRaw.length()) {
+                                val part = textRaw.opt(j)
+                                if (part is String) sb.append(part)
+                                else if (part is org.json.JSONObject) sb.append(part.optString("text", ""))
+                            }
+                            text = sb.toString()
+                        }
+                    }
+                    if (text.isNullOrBlank()) text = null
+                    
+                    var timestamp = msgObj.optLong("postTime", 0L)
+                    if (timestamp == 0L) timestamp = msgObj.optLong("timestamp", 0L)
+                    if (timestamp == 0L) {
+                        val dateUnixStr = msgObj.optString("date_unixtime", null)
+                        if (dateUnixStr != null) {
+                            timestamp = (dateUnixStr.toLongOrNull() ?: 0L) * 1000L
+                        }
+                    }
+                    // Fallback timestamp
+                    if (timestamp == 0L) {
+                        timestamp = System.currentTimeMillis() - ((msgsArray.length() - i) * 1000L)
+                    }
+                    
+                    participants.add(sender)
+                    messages.add(ParsedMessage(
+                        sender = sender,
+                        text = text,
+                        timestamp = timestamp,
+                        messageType = "TEXT"
+                    ))
+                }
+            }
+            
+            ParsedChat(
+                suggestedTitle = title,
+                messages = messages,
+                participants = participants.toList()
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse JSON", e)
+            ParsedChat(fileName ?: "Imported Chat", emptyList(), emptyList())
+        }
     }
 
     private fun parseTxt(context: Context, uri: Uri, fileName: String?): ParsedChat {

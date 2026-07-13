@@ -29,9 +29,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallMade
+import androidx.compose.material.icons.automirrored.filled.CallMissed
+import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FilterList
@@ -43,6 +49,7 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
@@ -115,30 +122,41 @@ import java.util.Locale
 // ── Display item model ────────────────────────────────────────────────────────
 
 private sealed class ChatItem {
-    data class DateHeader(val label: String) : ChatItem()
+    data class DateHeader(val label: String, val dateKey: String) : ChatItem()
     data class Msg(val entity: MessageEntity) : ChatItem()
     object UnreadHeader : ChatItem()
 }
 
 private fun buildDisplayList(messages: List<MessageEntity>): List<ChatItem> {
+    android.util.Log.d("ChatDetail", "Building display list for ${messages.size} messages")
     val result = mutableListOf<ChatItem>()
     val keyFmt = SimpleDateFormat("yyyyMMdd", Locale.getDefault())
     var lastKey = ""
     var unreadHeaderInserted = false
 
-    for (msg in messages) {
-        val key = keyFmt.format(Date(msg.postTime))
-        if (key != lastKey) {
-            result += ChatItem.DateHeader(formatDateLabel(msg.postTime))
-            lastKey = key
-        }
+    try {
+        for (msg in messages) {
+            val key = try {
+                keyFmt.format(Date(msg.postTime))
+            } catch (e: Exception) {
+                android.util.Log.e("ChatDetail", "Error formatting date for msg id: ${msg.id}, postTime: ${msg.postTime}", e)
+                "unknown_date"
+            }
 
-        if (!msg.isReadMessage && !msg.isFromMe && !unreadHeaderInserted) {
-            result += ChatItem.UnreadHeader
-            unreadHeaderInserted = true
-        }
+            if (key != lastKey) {
+                result += ChatItem.DateHeader(formatDateLabel(msg.postTime), key)
+                lastKey = key
+            }
 
-        result += ChatItem.Msg(msg)
+            if (!msg.isReadMessage && !msg.isFromMe && !unreadHeaderInserted) {
+                result += ChatItem.UnreadHeader
+                unreadHeaderInserted = true
+            }
+
+            result += ChatItem.Msg(msg)
+        }
+    } catch (e: Exception) {
+        android.util.Log.e("ChatDetail", "Fatal error in buildDisplayList", e)
     }
     return result
 }
@@ -171,6 +189,8 @@ fun ChatDetailScreen(title: String, packageName: String, onBack: () -> Unit) {
     var showMembersDialog by remember { mutableStateOf(false) }
     val filterParticipants = remember { mutableStateListOf<String>() }
     var showMenu by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showClearDialog by remember { mutableStateOf(false) }
 
     val clipboardManager = LocalClipboardManager.current
 
@@ -179,7 +199,64 @@ fun ChatDetailScreen(title: String, packageName: String, onBack: () -> Unit) {
     // Message awaiting delete confirmation
     var messageToDelete by remember { mutableStateOf<MessageEntity?>(null) }
 
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("Delete Thread") },
+            text = { Text("Are you sure you want to delete the entire conversation with '$title' permanently?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            db.messageDao().deleteConversation(title, packageName)
+                            onBack()
+                        }
+                    }
+                ) { Text("Delete", color = Color.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            title = { Text("Clear Messages") },
+            text = { Text("Are you sure you want to clear all messages in this thread?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            db.messageDao().clearConversation(title, packageName)
+                            val now = System.currentTimeMillis()
+                            db.messageDao().insert(MessageEntity(
+                                packageName = packageName,
+                                conversationTitle = title,
+                                sender = null,
+                                messageText = "Messages cleared",
+                                messageType = "SYSTEM",
+                                mediaPath = null,
+                                timestamp = now,
+                                notificationKey = null,
+                                postTime = now,
+                                dedupeKey = "CLEAR_${title}_$now",
+                                isReadMessage = true
+                            ))
+                            showClearDialog = false
+                        }
+                    }
+                ) { Text("Clear", color = Color.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     val allMessages by remember(title, packageName, searchQuery) {
+        android.util.Log.d("ChatDetail", "Fetching messages for: $title [$packageName] query='$searchQuery'")
         if (searchQuery.isBlank()) {
             db.messageDao().getMessagesForConversation(title, packageName)
         } else {
@@ -323,6 +400,14 @@ fun ChatDetailScreen(title: String, packageName: String, onBack: () -> Unit) {
                                     onDismissRequest = { showMenu = false }
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("Export as TXT") },
+                                        onClick = {
+                                            showMenu = false
+                                            ExportUtils.exportChatAsTxt(context, title, allMessages)
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Article, null) }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Export as JSON") },
                                         onClick = {
                                             showMenu = false
@@ -330,13 +415,22 @@ fun ChatDetailScreen(title: String, packageName: String, onBack: () -> Unit) {
                                         },
                                         leadingIcon = { Icon(Icons.Default.Share, null) }
                                     )
+                                    androidx.compose.material3.HorizontalDivider()
                                     DropdownMenuItem(
-                                        text = { Text("Export as PDF") },
+                                        text = { Text("Clear Messages") },
                                         onClick = {
                                             showMenu = false
-                                            ExportUtils.exportChatAsPdf(context, title, allMessages)
+                                            showClearDialog = true
                                         },
-                                        leadingIcon = { Icon(Icons.Default.PictureAsPdf, null) }
+                                        leadingIcon = { Icon(Icons.Default.DeleteSweep, null) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete Thread") },
+                                        onClick = {
+                                            showMenu = false
+                                            showDeleteDialog = true
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = Color.Red) }
                                     )
                                 }
                             }
@@ -409,14 +503,22 @@ fun ChatDetailScreen(title: String, packageName: String, onBack: () -> Unit) {
                         .padding(horizontal = 8.dp),
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
+                    val seenKeys = mutableSetOf<String>()
                     items(
                         items = displayItems,
                         key = { item ->
-                            when (item) {
-                                is ChatItem.DateHeader -> "header_${item.label}"
+                            val rawKey = when (item) {
+                                is ChatItem.DateHeader -> "header_${item.dateKey}"
                                 is ChatItem.UnreadHeader -> "unread_header"
-                                is ChatItem.Msg       -> item.entity.id
+                                is ChatItem.Msg       -> "msg_${item.entity.id}"
                             }
+                            var finalKey = rawKey
+                            var counter = 1
+                            while (!seenKeys.add(finalKey)) {
+                                finalKey = "${rawKey}_dup_$counter"
+                                counter++
+                            }
+                            finalKey
                         }
                     ) { item ->
                         when (item) {
@@ -824,6 +926,54 @@ private fun UnreadSeparator() {
     }
 }
 
+/**
+ * Detects "Reacted 👍 to \"some text\"" or standard SMS/iMessage reactions like "Loved “text”".
+ * Returns a Pair of (emoji, quotedText?) if it's a reaction message, null otherwise.
+ */
+private fun parseReactionMessage(text: String?): Pair<String, String?>? {
+    if (text.isNullOrBlank()) return null
+    val t = text.trim()
+    
+    // 1. WhatsApp/Telegram style: "Reacted <emoji(s)> to "<quoted>"" or "Reacted <emoji(s)> to a message"
+    val regexWaQuote = Regex("""^[Rr]eacted\s+(.+?)\s+to\s+["“](.+)["”]$""")
+    val regexWaNoQuote = Regex("""^[Rr]eacted\s+(.+?)\s+to\s+(.+)$""")
+    
+    val m = regexWaQuote.find(t)
+    if (m != null) {
+        return m.groupValues[1].trim() to m.groupValues[2].trim()
+    }
+    val m2 = regexWaNoQuote.find(t)
+    if (m2 != null) {
+        val emoji = m2.groupValues[1].trim()
+        val rest = m2.groupValues[2].trim()
+        if (emoji.length <= 8 && emoji.any { it.code > 127 }) {
+            return emoji to rest.takeIf { it != "a message" && it != "a photo" && it != "a video" && it != "a sticker" }
+        }
+    }
+    
+    // 2. iMessage/SMS fallback style: "Liked “Hi”", "Loved an image", etc.
+    val smsRegex = Regex("""^(Liked|Loved|Disliked|Laughed at|Emphasized|Questioned)\s+(?:["“](.+)["”]|an? (.+))$""", RegexOption.IGNORE_CASE)
+    val m3 = smsRegex.find(t)
+    if (m3 != null) {
+        val action = m3.groupValues[1].lowercase()
+        val emoji = when (action) {
+            "liked" -> "👍"
+            "loved" -> "❤️"
+            "disliked" -> "👎"
+            "laughed at" -> "😂"
+            "emphasized" -> "‼️"
+            "questioned" -> "❓"
+            else -> "👍"
+        }
+        val quote1 = m3.groupValues[2].trim()
+        val quote2 = m3.groupValues[3].trim()
+        val quote = if (quote1.isNotEmpty()) quote1 else if (quote2.isNotEmpty() && quote2 != "image" && quote2 != "message" && quote2 != "photo" && quote2 != "video") quote2 else null
+        return emoji to quote
+    }
+    
+    return null
+}
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
@@ -836,12 +986,17 @@ private fun MessageBubble(
     onLongClick: () -> Unit
 ) {
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    val isMe = msg.isFromMe
+    // Detect "Reacted 👍 to \"some text\"" pattern — treat as our own message
+    val reactionInfo = remember(msg.messageText) { parseReactionMessage(msg.messageText) }
+    val isReactionMsg = reactionInfo != null
+    val isMe = msg.isFromMe || isReactionMsg
+    val isImportant = msg.messageType.contains("_IMPORTANT")
     val bubbleColor = when {
+        isImportant -> if (isDark) Color(0xFFF9A825) else Color(0xFFFFF59D)
         isMe  -> if (isDark) OutgoingBubbleDark else OutgoingBubble
         else  -> if (isDark) IncomingBubbleDark else IncomingBubble
     }
-    val textColor = if (isDark) Color(0xFFE9EDE0) else Color(0xFF111B21)
+    val textColor = if (isImportant) Color(0xFF000000) else if (isDark) Color(0xFFE9EDE0) else Color(0xFF111B21)
     val isSticker = msg.messageType.uppercase() == "STICKER"
 
     Row(
@@ -934,34 +1089,55 @@ private fun MessageBubble(
                                 Spacer(Modifier.height(2.dp))
                             }
 
-                            when (msg.messageType.uppercase()) {
-                                "TEXT" -> {
-                                    if (!msg.messageText.isNullOrBlank()) {
-                                        Text(msg.messageText, color = textColor)
-                                    }
-                                }
-                                "IMAGE" -> {
-                                    ImageContent(msg.mediaPath, msg.messageText, textColor, onImageClick)
-                                }
-                                "VIDEO" -> {
-                                    VideoContent(msg.mediaPath, textColor)
-                                }
-                                "AUDIO" -> {
-                                    AudioContent(msg.mediaPath, msg.messageText, textColor)
-                                }
-                                "DOCUMENT" -> {
-                                    DocumentContent(msg.mediaPath, msg.messageText, textColor)
-                                }
-                                else -> {
-                                    if (msg.messageType.uppercase().startsWith("CALL_")) {
-                                        CallContent(msg.messageType, textColor)
+                            when {
+                                isReactionMsg -> {
+                                    // Show the quoted text the reaction was for (or a placeholder)
+                                    val quotedText = reactionInfo!!.second
+                                    if (!quotedText.isNullOrBlank()) {
+                                        Text(
+                                            quotedText,
+                                            color = textColor.copy(alpha = 0.75f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontStyle = FontStyle.Italic
+                                        )
                                     } else {
                                         Text(
-                                            "[${msg.messageType.lowercase()}]",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = textColor.copy(alpha = 0.7f)
+                                            reactionInfo.first, // just the emoji
+                                            style = MaterialTheme.typography.bodyLarge
                                         )
                                     }
+                                }
+                                msg.messageType.uppercase().startsWith("TEXT") -> {
+                                    if (!msg.messageText.isNullOrBlank()) {
+                                        Text(
+                                            text = msg.messageText, 
+                                            color = textColor,
+                                            fontWeight = if (isImportant) FontWeight.Bold else null
+                                        )
+                                    }
+                                }
+                                msg.messageType.uppercase().startsWith("IMAGE") -> {
+                                    ImageContent(msg.mediaPath, msg.messageText, textColor, onImageClick)
+                                }
+                                msg.messageType.uppercase().startsWith("VIDEO") -> {
+                                    VideoContent(msg.mediaPath, textColor)
+                                }
+                                msg.messageType.uppercase().startsWith("AUDIO") -> {
+                                    AudioContent(msg.mediaPath, msg.messageText, textColor)
+                                }
+                                msg.messageType.uppercase().startsWith("DOCUMENT") -> {
+                                    DocumentContent(msg.mediaPath, msg.messageText, textColor)
+                                }
+                                msg.messageType.uppercase().startsWith("CALL_") -> {
+                                    CallContent(msg.messageType, textColor)
+                                }
+                                else -> {
+                                    val safeType = msg.messageType.lowercase().replace("_important", "")
+                                    Text(
+                                        "[$safeType]",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = textColor.copy(alpha = 0.7f)
+                                    )
                                 }
                             }
 
@@ -992,8 +1168,15 @@ private fun MessageBubble(
                     }
                 }
             }
-            if (!msg.reactions.isNullOrBlank()) {
-                ReactionBadge(reactions = msg.reactions, isMe = isMe)
+            // Reaction badge: for reaction messages use the extracted emoji on bottom-right;
+            // for normal messages use the stored reactions field.
+            val badgeEmoji = when {
+                isReactionMsg -> reactionInfo!!.first
+                !msg.reactions.isNullOrBlank() -> msg.reactions
+                else -> null
+            }
+            if (badgeEmoji != null) {
+                ReactionBadge(reactions = badgeEmoji, isMe = isMe)
             }
         }
         
@@ -1007,12 +1190,30 @@ private fun MessageBubble(
 private fun CallContent(messageType: String, textColor: Color) {
     val isVideo = messageType.contains("VIDEO")
     val isMissed = messageType.contains("MISSED")
-    val icon = if (isVideo) Icons.Default.Videocam else Icons.Default.Call
-    val color = if (isMissed) Color.Red else WAGreen
+    val isIncoming = messageType.contains("INCOMING")
+    val isOutgoing = messageType.contains("OUTGOING")
+    val isBlocked = messageType.contains("BLOCKED") || messageType.contains("REJECTED")
+    
+    val icon = when {
+        isBlocked -> Icons.Default.Block
+        isVideo && isMissed -> Icons.AutoMirrored.Filled.CallMissed
+        isVideo && isIncoming -> Icons.AutoMirrored.Filled.CallReceived
+        isVideo && isOutgoing -> Icons.AutoMirrored.Filled.CallMade
+        isVideo -> Icons.Default.Videocam
+        isMissed -> Icons.AutoMirrored.Filled.CallMissed
+        isIncoming -> Icons.AutoMirrored.Filled.CallReceived
+        isOutgoing -> Icons.AutoMirrored.Filled.CallMade
+        else -> Icons.Default.Call
+    }
+    
+    val color = if (isMissed || isBlocked) Color.Red else if (isOutgoing) Color(0xFF1E88E5) else WAGreen
     val text = when (messageType) {
         "CALL_MISSED", "CALL_VIDEO_MISSED" -> "Missed call"
         "CALL_INCOMING", "CALL_VIDEO_INCOMING" -> "Incoming call"
         "CALL_OUTGOING", "CALL_VIDEO_OUTGOING" -> "Outgoing call"
+        "CALL_ONGOING", "CALL_VIDEO_ONGOING" -> "Ongoing call"
+        "CALL_BLOCKED" -> "Blocked call"
+        "CALL_REJECTED" -> "Rejected call"
         else -> "Call"
     }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
@@ -1080,25 +1281,27 @@ private fun ReplyBubble(sender: String?, text: String?, isDark: Boolean) {
 private fun ReactionBadge(reactions: String, isMe: Boolean) {
     Box(
         modifier = Modifier
-            .padding(top = (-10).dp)
-            .padding(horizontal = 8.dp),
+            .offset(x = if (isMe) (-6).dp else 6.dp, y = (-14).dp)
+            .padding(horizontal = 4.dp),
         contentAlignment = if (isMe) Alignment.CenterEnd else Alignment.CenterStart
     ) {
         Surface(
-            shape = CircleShape,
+            shape = RoundedCornerShape(50),
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            shadowElevation = 2.dp,
-            border = BorderStroke(0.5.dp, Color.LightGray.copy(alpha = 0.5f))
+            tonalElevation = 8.dp,
+            shadowElevation = 4.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
         ) {
             Text(
                 text = reactions,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp)
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                fontSize = 20.sp,
+                lineHeight = 24.sp
             )
         }
     }
 }
+
 
 @Composable
 private fun ParticipantDetailDialog(

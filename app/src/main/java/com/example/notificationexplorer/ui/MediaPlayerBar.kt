@@ -55,8 +55,12 @@ fun MediaPlayerBar(path: String, modifier: Modifier = Modifier) {
 
     LaunchedEffect(player) {
         if (player != null) {
-            duration = player.duration.coerceAtLeast(0)
-            playerReady = true
+            try {
+                duration = player.duration.coerceAtLeast(0)
+                playerReady = true
+            } catch (_: Exception) {
+                playerReady = false
+            }
         }
     }
 
@@ -65,13 +69,19 @@ fun MediaPlayerBar(path: String, modifier: Modifier = Modifier) {
         if (isPlaying) {
             while (true) {
                 val mp = player ?: break
-                if (!mp.isPlaying) {
+                try {
+                    if (!mp.isPlaying) {
+                        isPlaying = false
+                        progress = 0f
+                        break
+                    }
+                    val dur = mp.duration
+                    progress = if (dur > 0) mp.currentPosition.toFloat() / dur else 0f
+                } catch (_: Exception) {
                     isPlaying = false
                     progress = 0f
                     break
                 }
-                val dur = mp.duration
-                progress = if (dur > 0) mp.currentPosition.toFloat() / dur else 0f
                 delay(150)
             }
         }
@@ -90,12 +100,16 @@ fun MediaPlayerBar(path: String, modifier: Modifier = Modifier) {
         SmallFloatingActionButton(
             onClick = {
                 val mp = player ?: return@SmallFloatingActionButton
-                if (isPlaying) {
-                    mp.pause()
+                try {
+                    if (isPlaying) {
+                        mp.pause()
+                        isPlaying = false
+                    } else {
+                        mp.start()
+                        isPlaying = true
+                    }
+                } catch (_: Exception) {
                     isPlaying = false
-                } else {
-                    mp.start()
-                    isPlaying = true
                 }
             },
             shape = CircleShape,
@@ -115,7 +129,14 @@ fun MediaPlayerBar(path: String, modifier: Modifier = Modifier) {
             value = progress,
             onValueChange = { v ->
                 progress = v
-                player?.seekTo((v * (player.duration)).toInt())
+                try {
+                    player?.let { mp ->
+                        val dur = mp.duration
+                        if (dur > 0) {
+                            mp.seekTo((v * dur).toInt())
+                        }
+                    }
+                } catch (_: Exception) {}
             },
             enabled = playerReady,
             modifier = Modifier.weight(1f)
