@@ -79,7 +79,7 @@ Everything is local — no server, no account, no network calls, no root.
 - Database: `wa_messages.db` (Room/SQLite), app-private storage.
 - Media: `files/wa_media/`, app-private storage.
 - Uninstalling deletes both — use `adb pull` from
-  `/data/data/com.example.notificationexplorer/` for a copy elsewhere, and
+  `/data/data/com.sinpin.notificationexplorer/` for a copy elsewhere, and
   consider backing that folder up somewhere durable given what it holds.
 
 ## A note on testing

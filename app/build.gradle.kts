@@ -2,14 +2,15 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("com.google.devtools.ksp")
+    // id("com.google.gms.google-services")
 }
 
 android {
-    namespace = "com.example.notificationexplorer"
+    namespace = "com.sinpin.notificationexplorer"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.example.notificationexplorer"
+        applicationId = "com.sinpin.notificationexplorer"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -62,6 +63,14 @@ dependencies {
 
     implementation("androidx.navigation:navigation-compose:2.7.7")
     implementation("io.coil-kt:coil-compose:2.6.0")
+    
+    // Serialization
+    implementation("com.google.code.gson:gson:2.10.1")
+
+    // Firebase
+    implementation(platform("com.google.firebase:firebase-bom:33.1.2"))
+    implementation("com.google.firebase:firebase-database-ktx")
+    implementation("com.google.firebase:firebase-auth-ktx")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
